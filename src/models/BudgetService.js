@@ -4,14 +4,14 @@
 // The main business engine for the personal finance tracker.
 // Encapsulates the operations for adding, editing, deleting,
 // searching, and calculating values for transactions and bank accounts.
-// Handles localStorage synchronization and optional DB syncing.
+// Handles optional DB synchronization.
 // ================================================================
 
 import { Transaction } from './Transaction';
 import { BankAccount } from './BankAccount';
 import { TransactionCollection } from './TransactionCollection';
 import { BankAccountCollection } from './BankAccountCollection';
-import { syncExpenses, syncIncomes, syncBankAccounts } from '../utils/dataSync';
+import { syncExpenses, syncIncomes } from '../utils/dataSync';
 import { getTodayDateString } from '../utils/currencyUtils';
 
 export class BudgetService {
@@ -180,23 +180,17 @@ export class BudgetService {
       updated = [...currentBanks, newBank];
     }
     this.bankAccounts = updated;
-    const serialized = updated.map(b => b.toJSON());
-    localStorage.setItem('budget_bank_accounts', JSON.stringify(serialized));
-    syncBankAccounts(serialized);
     return newBank;
   }
 
   /**
    * deleteBankAccount
-   * Permanently deletes a bank account and cleans up local storage.
+   * Permanently deletes a bank account from state.
    *
    * @param {string} id - The bank account ID to delete
    */
   deleteBankAccount(id) {
     const updated = this.bankAccounts.filter(b => b.id !== id);
     this.bankAccounts = updated;
-    const serialized = updated.map(b => b.toJSON());
-    localStorage.setItem('budget_bank_accounts', JSON.stringify(serialized));
-    syncBankAccounts(serialized);
   }
 }

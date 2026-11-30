@@ -44,7 +44,7 @@
 //       with import statements from the paths above.
 // ================================================================
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { BudgetService } from '../models/BudgetService';
 import userProfileImg from '../assets/user_profile.jpg';
 import {
@@ -73,6 +73,9 @@ import {
   Clock,
   CheckCircle2,
   X,
+  RefreshCw,
+  Cloud,
+  CloudOff,
 } from 'lucide-react';
 
 // Modular Layouts, Views, and Modals
@@ -106,7 +109,7 @@ import { Login } from './Login';
 import { THEMES } from '../constants/themes';
 import { ALL_CURRENCIES } from '../constants/currencies';
 import { INCOME_CATEGORIES, AVAILABLE_ICONS, ALL_MONTHS } from '../constants/categories';
-import { fetchExpenses, fetchIncomes, fetchBankAccounts, fetchCurrencies, fetchSettings, syncExpenses, syncIncomes, syncBankAccounts, syncCurrencies, syncSettings, safeJsonParse } from '../utils/dataSync';
+import { fetchExpenses, fetchIncomes, fetchBankAccounts, fetchCurrencies, fetchSettings, syncExpenses, syncIncomes, syncBankAccounts, syncCurrencies, syncSettings } from '../utils/dataSync';
 import { getTodayDateString, formatCurrency, convertCurrency } from '../utils/currencyUtils';
 import { supabase, hasSupabase } from '../utils/supabaseClient';
 
@@ -221,17 +224,31 @@ const Dashboard = () => {
   const [formType,  setFormType]  = useState('expense'); // 'expense' | 'income'
 
   const [isDataLoaded, setIsDataLoaded] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'synced' | 'error'
+  const [syncError, setSyncError] = useState('');
+  const isHydratingRef = useRef(false);
 
-  // ── §7b: STARTUP DATA FETCH FROM GOOGLE SHEETS (cloud) ────────
+  // ── §7b: LIVE SUPABASE SYNC HELPERS ───────────────────────────
+  const runSync = useCallback(async (syncFn) => {
+    setSyncStatus('syncing');
+    setSyncError('');
+    try {
+      await syncFn();
+      setSyncStatus('synced');
+    } catch (err) {
+      console.error('[Supabase Sync Error]', err);
+      setSyncStatus('error');
+      setSyncError(err?.message || 'Sync failed');
+    }
+  }, []);
 
+  const syncExpensesToDatabase = useCallback(async (updatedExpenses) => {
+    await runSync(() => syncExpenses(updatedExpenses));
+  }, [runSync]);
 
-  const syncExpensesToDatabase = async (updatedExpenses) => {
-    await syncExpenses(updatedExpenses);
-  };
-
-  const syncIncomesToDatabase = async (updatedIncomes) => {
-    await syncIncomes(updatedIncomes);
-  };
+  const syncIncomesToDatabase = useCallback(async (updatedIncomes) => {
+    await runSync(() => syncIncomes(updatedIncomes));
+  }, [runSync]);
 
   // Add / Edit Expense+Income modal — open/close flag
   const [isAddExpenseOpen, setIsAddExpenseOpen] = useState(false);
@@ -241,64 +258,33 @@ const Dashboard = () => {
   // Currency Manager modal — lets the user add/remove currencies
   const [isCurrencyManagerOpen,    setIsCurrencyManagerOpen]    = useState(false);
   const [selectedCurrencyToAdd,    setSelectedCurrencyToAdd]    = useState('USD');
-  // Active currency list (persisted to localStorage)
+  // Active currency list (synced live with Supabase)
   // Default includes AED as the primary currency
-  const [currencies, setCurrencies] = useState(() => {
-    const cached = localStorage.getItem('budget_currencies');
-    const parsed = safeJsonParse(cached, null) || [
-      { code: 'USD', name: 'United States Dollar (USD)', symbol: '$' },
-      { code: 'GBP', name: 'British Pound (GBP)', symbol: '£' },
-      { code: 'EUR', name: 'Euro (EUR)', symbol: '€' },
-      { code: 'JPY', name: 'Japanese Yen (JPY)', symbol: '¥' },
-      { code: 'CAD', name: 'Canadian Dollar (CAD)', symbol: 'C$' },
-      { code: 'AUD', name: 'Australian Dollar (AUD)', symbol: 'A$' },
-      { code: 'AED', name: 'Default', symbol: 'AED', isDefault: true },
-      { code: 'LKR', name: 'Sri Lankan Rupee (LKR)', symbol: 'LKR' }
-    ];
-    // Ensure LKR is always in the active list
-    const hasLKR = parsed.some(c => c.code === 'LKR');
-    if (!hasLKR) {
-      parsed.push({ code: 'LKR', name: 'Sri Lankan Rupee (LKR)', symbol: 'LKR' });
-    }
-    return parsed;
-  });
+  const [currencies, setCurrencies] = useState(() => [
+    { code: 'USD', name: 'United States Dollar (USD)', symbol: '$' },
+    { code: 'GBP', name: 'British Pound (GBP)', symbol: '£' },
+    { code: 'EUR', name: 'Euro (EUR)', symbol: '€' },
+    { code: 'JPY', name: 'Japanese Yen (JPY)', symbol: '¥' },
+    { code: 'CAD', name: 'Canadian Dollar (CAD)', symbol: 'C$' },
+    { code: 'AUD', name: 'Australian Dollar (AUD)', symbol: 'A$' },
+    { code: 'AED', name: 'Default', symbol: 'AED', isDefault: true },
+    { code: 'LKR', name: 'Sri Lankan Rupee (LKR)', symbol: 'LKR' }
+  ]);
 
-  // Persist currencies whenever the list changes (Google Sheets cloud)
+  // Persist currencies immediately to Supabase whenever the list changes
   useEffect(() => {
-    if (!isDataLoaded) return;
-    syncCurrencies(currencies);
-  }, [currencies, isDataLoaded]);
+    if (!isDataLoaded || isHydratingRef.current) return;
+    runSync(() => syncCurrencies(currencies));
+  }, [currencies, isDataLoaded, runSync]);
 
-  // Bank Accounts — persisted to cloud
-  // Structure of each account:
-  //   { id, bankName, accountType, currency, balance, limit, remainingLimit,
-  //     branch, country, accountNumbers[] }
-  const [bankAccounts, setBankAccounts] = useState(() => {
-    const cached = localStorage.getItem('budget_bank_accounts');
-    const baseList = safeJsonParse(cached, null) || [
-      { id: 'b1', bankName: 'BOC', accountType: 'Savings', currency: 'LKR', balance: 250000, accountNumbers: ['1204-5678-9012'], balances: [250000] },
-      { id: 'b2', bankName: 'Commercial Bank', accountType: 'Credit Card', currency: 'AED', limit: 10000, remainingLimit: 7500 },
-      { id: 'b3', bankName: 'Sampath Bank', accountType: 'Savings', currency: 'LKR', balance: 120000, accountNumbers: ['9081-2345-6789'], balances: [120000] }
-    ];
-    return baseList.map(b => {
-      if (b.accountType !== 'Credit Card') {
-        const hasNumbers = Array.isArray(b.accountNumbers) && b.accountNumbers.length > 0 && b.accountNumbers[0];
-        const hasBalances = Array.isArray(b.balances) && b.balances.length > 0;
-        return {
-          ...b,
-          accountNumbers: hasNumbers ? b.accountNumbers : [b.id === 'b1' ? '1204-5678-9012' : (b.id === 'b3' ? '9081-2345-6789' : '9999-8888-7777')],
-          balances: hasBalances ? b.balances : [b.balance || 0]
-        };
-      }
-      return b;
-    });
-  });
+  // Bank Accounts — persisted live to Supabase
+  const [bankAccounts, setBankAccounts] = useState([]);
 
-  // Persist bank accounts whenever the list changes (Google Sheets cloud)
+  // Persist bank accounts immediately to Supabase whenever the list changes
   useEffect(() => {
-    if (!isDataLoaded) return;
-    syncBankAccounts(bankAccounts);
-  }, [bankAccounts, isDataLoaded]);
+    if (!isDataLoaded || isHydratingRef.current) return;
+    runSync(() => syncBankAccounts(bankAccounts));
+  }, [bankAccounts, isDataLoaded, runSync]);
 
   // Bank Account MODAL state — open/close + which record is being edited
   const [isBankModalOpen,      setIsBankModalOpen]      = useState(false);
@@ -307,33 +293,18 @@ const Dashboard = () => {
   const [transferFromId,       setTransferFromId]       = useState('');
 
   
-  // Custom user-added items for the bank modal dropdowns (Google Sheets cloud)
-  const [customBanks, setCustomBanks] = useState(() => {
-    return safeJsonParse(localStorage.getItem('budget_custom_banks'), []);
-  });
+  // Custom user-added items for the bank modal dropdowns (synced live with Supabase)
+  const [customBanks, setCustomBanks] = useState([]);
 
-  const [customAccountTypes, setCustomAccountTypes] = useState(() => {
-    return safeJsonParse(localStorage.getItem('budget_custom_account_types'), []);
-  });
+  const [customAccountTypes, setCustomAccountTypes] = useState([]);
 
-  const [customBranches, setCustomBranches] = useState(() => {
-    return safeJsonParse(localStorage.getItem('budget_custom_branches'), []);
-  });
+  const [customBranches, setCustomBranches] = useState([]);
 
-  const [plannedBudget, setPlannedBudget] = useState(() => {
-    const parsed = safeJsonParse(localStorage.getItem('budget_settings'), {});
-    return parsed?.plannedBudget || { income: 0, expenses: 0 };
-  });
+  const [plannedBudget, setPlannedBudget] = useState({ income: 0, expenses: 0 });
 
-  const [bills, setBills] = useState(() => {
-    const parsed = safeJsonParse(localStorage.getItem('budget_settings'), {});
-    return Array.isArray(parsed?.bills) && parsed.bills.length > 0 ? parsed.bills : DEFAULT_BILLS;
-  });
+  const [bills, setBills] = useState(DEFAULT_BILLS);
 
-  const [recurringIncomes, setRecurringIncomes] = useState(() => {
-    const parsed = safeJsonParse(localStorage.getItem('budget_settings'), {});
-    return Array.isArray(parsed?.recurringIncomes) ? parsed.recurringIncomes : [];
-  });
+  const [recurringIncomes, setRecurringIncomes] = useState([]);
 
   const hydrateIncomeCategories = (rawList) => {
     if (!Array.isArray(rawList) || rawList.length === 0) return INCOME_CATEGORIES;
@@ -371,25 +342,16 @@ const Dashboard = () => {
       })),
     }));
 
-  const [incomeCategories, setIncomeCategories] = useState(() => {
-    const parsed = safeJsonParse(localStorage.getItem('budget_settings'), {});
-    return hydrateIncomeCategories(parsed?.incomeCategories);
-  });
+  const [incomeCategories, setIncomeCategories] = useState(() => hydrateIncomeCategories([]));
 
-  const [userProfile, setUserProfile] = useState(() => {
-    const parsed = safeJsonParse(localStorage.getItem('budget_settings'), {});
-    return parsed?.userProfile && typeof parsed.userProfile === 'object' ? parsed.userProfile : { nickname: '', avatarUrl: '' };
-  });
+  const [userProfile, setUserProfile] = useState({ nickname: '', avatarUrl: '' });
 
-  const [bankTransfers, setBankTransfers] = useState(() => {
-    const parsed = safeJsonParse(localStorage.getItem('budget_settings'), {});
-    return Array.isArray(parsed?.bankTransfers) ? parsed.bankTransfers : [];
-  });
+  const [bankTransfers, setBankTransfers] = useState([]);
 
-  // Persist all custom bank lists, planning budget, bills, recurring incomes, income categories, user profile, and transfers to settings in cloud
+  // Persist all custom bank lists, planning budget, bills, recurring incomes, income categories, user profile, and transfers immediately to Supabase
   useEffect(() => {
-    if (!isDataLoaded) return;
-    syncSettings({
+    if (!isDataLoaded || isHydratingRef.current) return;
+    runSync(() => syncSettings({
       customBanks,
       customAccountTypes,
       customBranches,
@@ -399,8 +361,8 @@ const Dashboard = () => {
       incomeCategories: serializeIncomeCategories(incomeCategories),
       userProfile,
       bankTransfers,
-    });
-  }, [customBanks, customAccountTypes, customBranches, plannedBudget, bills, recurringIncomes, incomeCategories, userProfile, bankTransfers, isDataLoaded]);
+    }));
+  }, [customBanks, customAccountTypes, customBranches, plannedBudget, bills, recurringIncomes, incomeCategories, userProfile, bankTransfers, isDataLoaded, runSync]);
 
 
 
@@ -475,10 +437,14 @@ const Dashboard = () => {
     return foundIncome ? foundIncome.icon : Wallet;
   };
 
-  // On login / mount, fetch all data from Supabase (with GAS & localStorage fallback).
-  useEffect(() => {
+  // Fetch all data directly from Supabase (live server — no localStorage)
+  const loadAll = useCallback(async () => {
     if (!isLoggedIn) return;
-    const loadAll = async () => {
+    isHydratingRef.current = true;
+    await Promise.resolve();
+    setSyncStatus('syncing');
+    setSyncError('');
+    try {
       const getIcon = (catName) => {
         const foundExpense = INITIAL_CATEGORIES.find(c => c.name.toLowerCase() === catName?.toLowerCase());
         if (foundExpense) return foundExpense.icon;
@@ -556,9 +522,35 @@ const Dashboard = () => {
         }
       }
       setIsDataLoaded(true);
-    };
-    loadAll();
+      setSyncStatus('synced');
+    } catch (err) {
+      console.error('[Supabase Load Error]', err);
+      setSyncStatus('error');
+      setSyncError(err?.message || 'Failed to load data from Supabase');
+    } finally {
+      setTimeout(() => {
+        isHydratingRef.current = false;
+      }, 0);
+    }
   }, [isLoggedIn]);
+
+  useEffect(() => {
+    if (!isLoggedIn) return;
+    const timer = setTimeout(() => {
+      loadAll();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isLoggedIn, loadAll]);
+
+  // Auto-refresh from Supabase when returning to the browser tab
+  useEffect(() => {
+    if (!isLoggedIn) return;
+    const handleFocus = () => {
+      loadAll();
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [isLoggedIn, loadAll]);
 
   const budgetService = new BudgetService(expenses, incomes, bankAccounts);
 
@@ -1329,6 +1321,35 @@ const Dashboard = () => {
           </div>
           
           <div className="flex items-center gap-5 ml-4">
+            <button
+              onClick={loadAll}
+              disabled={syncStatus === 'syncing'}
+              title={syncStatus === 'error' ? `Supabase Error: ${syncError} (Click to retry)` : 'Live synced with Supabase (Click to refresh)'}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer disabled:opacity-60"
+              style={{
+                borderColor: syncStatus === 'error' ? COLORS.red : COLORS.border,
+                color: syncStatus === 'error' ? COLORS.red : syncStatus === 'synced' ? COLORS.green : COLORS.textSecondary,
+                backgroundColor: COLORS.bgCard,
+              }}
+            >
+              {syncStatus === 'syncing' ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Syncing...</span>
+                </>
+              ) : syncStatus === 'error' ? (
+                <>
+                  <CloudOff className="w-3.5 h-3.5" />
+                  <span>Sync Error</span>
+                </>
+              ) : (
+                <>
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>Live</span>
+                </>
+              )}
+            </button>
+
             <button 
               onClick={() => setIsDarkMode(!isDarkMode)}
               className="transition-colors hover:opacity-80 cursor-pointer" 
